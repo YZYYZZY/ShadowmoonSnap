@@ -24,4 +24,4 @@ createRoot(document.getElementById("root")!).render(
 
 
 // 年度整活契约：用满 3 次才问，浏览器预览下自动跳过
-void mountCovenant();
+if (!new URLSearchParams(location.search).has("pin")) void mountCovenant();

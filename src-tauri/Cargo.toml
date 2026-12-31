@@ -1,6 +1,6 @@
 [package]
 name = "shadowmoon-snap"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shadowmoon Snap — 截图、标注、钉在屏上"
 authors = ["Shadowmoon"]
 edition = "2021"
@@ -30,6 +30,13 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Com",
+    "Foundation",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
 ] }
 shadowmoon-covenant = { path = "../../../packages/covenant-rs" }
 
