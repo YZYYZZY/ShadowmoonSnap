@@ -1,13 +1,14 @@
 {
   "name": "@shadowmoon/snap",
   "private": true,
-  "version": "0.3.2",
+  "version": "0.3.3",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test:qr": "node scripts/test_qr.mjs",
+    "test:imgtool": "node scripts/test_imgtool.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

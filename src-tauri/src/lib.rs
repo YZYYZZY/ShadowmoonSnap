@@ -19,6 +19,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindow};
 
+mod fileio;
 mod scroll;
 
 #[cfg(target_os = "windows")]
@@ -688,6 +689,8 @@ pub fn run() {
             scroll::scroll_finish,
             scroll::scroll_cancel,
             scroll::scroll_take_result,
+            fileio::read_image_files,
+            fileio::save_images_to_dir,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Shadowmoon Snap");

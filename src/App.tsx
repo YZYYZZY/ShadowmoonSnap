@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PreferenceControls } from "./lib/i18n";
 import { decodeQrFromRgba } from "./lib/qr";
+import { ImgToolModal } from "./components/ImgToolModal";
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 const params = new URLSearchParams(window.location.search);
@@ -387,6 +388,7 @@ function MainApp() {
   const [ocrBusy, setOcrBusy] = useState(false);
   const [qrResult, setQrResult] = useState<string | null>(null);
   const [qrBusy, setQrBusy] = useState(false);
+  const [imgTool, setImgTool] = useState<{ tab: "stitch" | "split"; initial: { url: string; w: number; h: number } | null } | null>(null);
   const [longShot, setLongShot] = useState(false);
   const [toast, setToast] = useState<{ text: string; bad?: boolean } | null>(null);
 
@@ -1141,10 +1143,59 @@ function MainApp() {
     }
   }, [qrResult, say]);
 
+  /* ---------- 拼接与分割弹窗 ---------- */
+
+  const openImgTool = useCallback((tab: "stitch" | "split") => {
+    let initial: { url: string; w: number; h: number } | null = null;
+    const s = selRef.current, img = imgRef.current;
+    if (s && img && s.w >= 1 && s.h >= 1) {
+      const w = Math.round(s.w), h = Math.round(s.h);
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      const ctx = c.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(img, s.x, s.y, s.w, s.h, 0, 0, w, h);
+        initial = { url: c.toDataURL("image/png"), w, h };
+      }
+    }
+    setImgTool({ tab, initial });
+  }, []);
+
+  const handleImgToolToEditor = useCallback(async (dataUrl: string, w: number, h: number) => {
+    setImgTool(null);
+    try {
+      if (overlay && isTauri) {
+        // 从全屏覆盖层进入：用后端恢复正常工作台窗口几何并取消最小化（窗口操作失败不影响图片载入）
+        await invokeCmd("shot_overlay_end").catch(() => {});
+        try {
+          const { getCurrentWindow } = await import("@tauri-apps/api/window");
+          await getCurrentWindow().unminimize();
+          await getCurrentWindow().setFocus();
+        } catch {
+          /* 忽略窗口激活细节异常 */
+        }
+      }
+      setOverlay(false);
+      setMarks([]);
+      setSel({ x: 0, y: 0, w, h });
+      setTool("select");
+      setLongShot(h > w * 2 && h > 900);
+      setShot((prev) => ({ url: dataUrl, w, h, scale: prev?.scale || 1, x: 0, y: 0, monitorName: "拼接合成" }));
+      say(`已载入图片（${w}×${h}），可继续标注或导出`);
+    } catch (e) {
+      say(`载入编辑器失败：${String(e)}`, true);
+    }
+  }, [overlay, say]);
+
   /* ---------- 快捷键 ---------- */
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // 拼接/分割弹窗打开时：只处理 Esc 关闭，其余交互交给弹窗内控件
+      if (imgTool) {
+        if (e.key === "Escape") { e.preventDefault(); setImgTool(null); }
+        return;
+      }
       // 二维码弹窗打开时：Esc 关闭、Enter 复制，其余按键（含 Ctrl+C）交给原生文本框
       if (qrResult !== null) {
         if (e.key === "Escape") { e.preventDefault(); setQrResult(null); }
@@ -1198,7 +1249,7 @@ function MainApp() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [copy, save, ocr, overlay, countdown, exitOverlay, qrResult, copyQrText]);
+  }, [copy, save, ocr, overlay, countdown, exitOverlay, qrResult, copyQrText, imgTool]);
 
   /* ---------- 渲染 ---------- */
 
@@ -1249,6 +1300,9 @@ function MainApp() {
       <button className="act" onClick={() => runQr()} disabled={!sel || qrBusy} title="离线识别选区内的二维码（纯本地计算，不上传图片）">
         {qrBusy ? "扫码中…" : "扫码"}
       </button>
+      {overlay && (
+        <button className="act" onClick={() => openImgTool("stitch")} title="拼接多张图片或分割当前长图（本地离线处理）">拼接</button>
+      )}
       <button className="act" onClick={() => void runOcr()} disabled={!sel || ocrBusy} title="本地 OCR 识别选区文字">
         {ocrBusy ? "识别中…" : "识字"}
       </button>
@@ -1265,7 +1319,7 @@ function MainApp() {
     const ly = (sel.y / (shot?.h || 1)) * r.height + r.top;
     const lh = (sel.h / (shot?.h || 1)) * r.height;
     const top = ly + lh + 64 > window.innerHeight - 8 ? Math.max(8, ly - 66) : ly + lh + 10;
-    return { left: Math.max(8, Math.min(window.innerWidth - 930, lx)), top };
+    return { left: Math.max(8, Math.min(window.innerWidth - 1000, lx)), top };
   })();
 
   return (
@@ -1307,9 +1361,10 @@ function MainApp() {
           >
             重选
           </button>
+          <button className="icon-btn" onClick={() => openImgTool("stitch")} title="拼接多张图片或分割长图（本地离线处理）">拼接/分割</button>
 
           <div className="spacer" />
-          <span className="ver-tag">v0.3.2</span>
+          <span className="ver-tag">v0.3.3</span>
           <PreferenceControls />
 
           <div className="win-controls">
@@ -1329,7 +1384,7 @@ function MainApp() {
       <main className="stage">
         {!shot && (
           <div className="stage-empty">
-            <p>框住一块，讲清楚它。<br />支持窗口识别、滚动长截图、离线扫码与本地识字。</p>
+            <p>框住一块，讲清楚它。<br />支持窗口识别、滚动长截图、离线扫码、图片拼接分割与本地识字。</p>
             <button className="big-btn" onClick={() => startCapture(DELAYS[delayIdx])} disabled={busy}>
               {busy ? "正在准备…" : "立即截屏"}
             </button>
@@ -1455,6 +1510,17 @@ function MainApp() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* 图片拼接与分割弹窗 */}
+      {imgTool && (
+        <ImgToolModal
+          initialTab={imgTool.tab}
+          initialImage={imgTool.initial}
+          onLoadToEditor={(url, w, h) => void handleImgToolToEditor(url, w, h)}
+          onClose={() => setImgTool(null)}
+          onToast={say}
+        />
       )}
 
       {toast && <div className={`toast${toast.bad ? " bad" : ""}`}>{toast.text}</div>}
