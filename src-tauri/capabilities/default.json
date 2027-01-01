@@ -4,7 +4,8 @@
   "description": "Shadowmoon Snap 权限：主窗口与贴图窗口（pin-*）",
   "windows": [
     "main",
-    "pin-*"
+    "pin-*",
+    "scroll-ctrl"
   ],
   "permissions": [
     "core:default",

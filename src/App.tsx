@@ -4,6 +4,7 @@ import { PreferenceControls } from "./lib/i18n";
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 const params = new URLSearchParams(window.location.search);
 const isPinWindow = params.get("pin") === "1";
+const isScrollWindow = params.get("scroll") === "1";
 const isDemo = params.get("demo") === "1";
 
 type Tool = "select" | "rect" | "ellipse" | "arrow" | "pen" | "highlighter" | "mosaic" | "text";
@@ -267,6 +268,107 @@ function PinView() {
   );
 }
 
+/* ================= 滚动长截图控制条窗口 ================= */
+
+interface ScrollStatus {
+  running: boolean;
+  finished: boolean;
+  cancelled: boolean;
+  auto_scroll: boolean;
+  total_h: number;
+  frames: number;
+  last_dy: number;
+  status: string;
+  preview_b64: string;
+}
+
+function ScrollBarView() {
+  const [st, setSt] = useState<ScrollStatus | null>(null);
+  const [speed, setSpeed] = useState<"slow" | "std" | "fast">("std");
+
+  useEffect(() => {
+    if (!isTauri) {
+      setSt({ running: true, finished: false, cancelled: false, auto_scroll: true, total_h: 1280, frames: 4, last_dy: 280, status: "拼接中 · 本次 +280px（预览模式）", preview_b64: "" });
+      return;
+    }
+    const pull = async () => {
+      try {
+        const s = await invokeCmd<ScrollStatus>("scroll_status");
+        setSt(s);
+      } catch {
+        /* 会话刚结束窗口即将关闭 */
+      }
+    };
+    void pull();
+    const id = window.setInterval(() => void pull(), 280);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!isTauri) return;
+      if (e.key === "Escape") { e.preventDefault(); void invokeCmd("scroll_cancel").catch(() => {}); }
+      else if (e.key === "Enter") { e.preventDefault(); void invokeCmd("scroll_finish").catch(() => {}); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const toggleAuto = () => {
+    const next = !(st?.auto_scroll ?? true);
+    if (isTauri) void invokeCmd("scroll_set_auto", { on: next }).catch(() => {});
+    setSt((p) => (p ? { ...p, auto_scroll: next } : p));
+  };
+
+  const setSp = (lv: "slow" | "std" | "fast") => {
+    setSpeed(lv);
+    if (isTauri) void invokeCmd("scroll_set_speed", { level: lv }).catch(() => {});
+  };
+
+  const autoOn = st?.auto_scroll ?? true;
+
+  return (
+    <div className="scr-root">
+      <div
+        className="scr-head"
+        onMouseDown={(e) => {
+          if (e.button === 0 && !(e.target as HTMLElement).closest("button")) void winAction("drag");
+        }}
+      >
+        <span className="scr-dot" />
+        <b>滚动长截图</b>
+        <span className="scr-head-hint" title="悬浮条不要遮挡选区；Esc 取消，Enter 完成">勿遮挡选区</span>
+      </div>
+      <div className="scr-body">
+        <div className="scr-thumb">
+          {st?.preview_b64 ? <img src={`data:image/png;base64,${st.preview_b64}`} alt="预览" draggable={false} /> : <span>预览</span>}
+        </div>
+        <div className="scr-info">
+          <div className="scr-stats">
+            已拼接 {st?.total_h ?? 0} px · {st?.frames ?? 1} 帧
+            {(st?.last_dy ?? 0) > 0 && <span className="scr-delta"> +{st!.last_dy}px</span>}
+          </div>
+          <div className="scr-status" title={st?.status}>{st?.status || "正在准备…"}</div>
+          <div className="scr-btns">
+            <button className={`scr-btn${autoOn ? " on" : ""}`} onClick={toggleAuto} title="暂停后可手动滚动鼠标滚轮">
+              {autoOn ? "自动滚动：开" : "自动滚动：关"}
+            </button>
+            <div className="scr-speed">
+              {([["slow", "慢"], ["std", "标准"], ["fast", "快"]] as const).map(([k, lb]) => (
+                <button key={k} className={speed === k ? "on" : ""} onClick={() => setSp(k)}>{lb}</button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+      <div className="scr-foot">
+        <button className="scr-btn" title="取消本次长截图 (Esc)" onClick={() => isTauri && invokeCmd("scroll_cancel").catch(() => {})}>取消 Esc</button>
+        <button className="scr-btn primary" title="完成拼接并载入工作台 (Enter)" onClick={() => isTauri && invokeCmd("scroll_finish").catch(() => {})}>完成 Enter</button>
+      </div>
+    </div>
+  );
+}
+
 /* ================= 主界面 ================= */
 
 function MainApp() {
@@ -282,6 +384,7 @@ function MainApp() {
   const [delayIdx, setDelayIdx] = useState(0);
   const [ocr, setOcr] = useState<{ text: string; lines: string[] } | null>(null);
   const [ocrBusy, setOcrBusy] = useState(false);
+  const [longShot, setLongShot] = useState(false);
   const [toast, setToast] = useState<{ text: string; bad?: boolean } | null>(null);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -518,6 +621,7 @@ function MainApp() {
       }
       setSel(null);
       setMarks([]);
+      setLongShot(false);
       setHoverWinClear();
       setTool("select");
       setOverlay(true);
@@ -559,6 +663,7 @@ function MainApp() {
   const exitOverlay = useCallback(async () => {
     hideMagnifier();
     hoverRef.current = null;
+    setLongShot(false);
     setOverlay(false);
     if (isTauri) {
       try {
@@ -899,6 +1004,65 @@ function MainApp() {
     }
   }, [exitOverlay, say]);
 
+  /* ---------- 滚动长截图 ---------- */
+
+  const startLongShot = useCallback(async () => {
+    const curSel = selRef.current;
+    const s = shotRef.current;
+    if (!curSel || !s) { say("先框选要滚动截图的区域", true); return; }
+    if (curSel.w < 40 || curSel.h < 40) { say("选区太小，宽高需至少 40 像素", true); return; }
+    if (!isTauri) { say("滚动长截图需在桌面应用中使用", true); return; }
+    hideMagnifier();
+    try {
+      await invokeCmd("scroll_begin", {
+        sx: Math.round(s.x + curSel.x),
+        sy: Math.round(s.y + curSel.y),
+        w: Math.round(curSel.w),
+        h: Math.round(curSel.h),
+      });
+    } catch (e) {
+      say(`长截图启动失败：${String(e)}`, true);
+    }
+  }, [hideMagnifier, say]);
+
+  // 滚动会话完成：Rust 已恢复普通工作台窗口，这里拉取长图并载入编辑器
+  useEffect(() => {
+    if (!isTauri) return;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/event").then(({ listen }) =>
+      listen("snap://scroll-ready", () => {
+        void (async () => {
+          try {
+            const b64 = await invokeCmd<string>("scroll_take_result");
+            const bin = atob(b64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            const url = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
+            const img = await new Promise<HTMLImageElement>((ok, err) => {
+              const im = new Image();
+              im.onload = () => ok(im);
+              im.onerror = err;
+              im.src = url;
+            });
+            setShot((prev) => {
+              if (prev) URL.revokeObjectURL(prev.url);
+              return { url, w: img.naturalWidth, h: img.naturalHeight, scale: prev?.scale || 1, x: 0, y: 0, monitorName: "滚动长截图" };
+            });
+            setMarks([]);
+            setSel({ x: 0, y: 0, w: img.naturalWidth, h: img.naturalHeight });
+            setTool("select");
+            setLongShot(true);
+            setOverlay(false);
+            say(`长截图完成（${img.naturalWidth}×${img.naturalHeight}），可标注、复制或保存`);
+          } catch (e) {
+            say(`读取长图失败：${String(e)}`, true);
+          }
+        })();
+      })
+    ).then((u) => { unlisten = u; });
+    return () => { if (unlisten) unlisten(); };
+  }, [say]);
+
   const runOcr = useCallback(async () => {
     const canvas = renderResult();
     if (!canvas) { say("先框选要识别的区域", true); return; }
@@ -1022,6 +1186,9 @@ function MainApp() {
   const actButtons = (
     <>
       <button className="act" onClick={() => void pinShot()} disabled={!sel} title="贴图：钉在屏幕上">贴图</button>
+      <button className="act" onClick={() => void startLongShot()} disabled={!sel || !overlay} title="滚动长截图：锁定当前选区，自动滚动拼接网页或长文（也可手动滚轮）">
+        长截图
+      </button>
       <button className="act" onClick={() => void runOcr()} disabled={!sel || ocrBusy} title="本地 OCR 识别选区文字">
         {ocrBusy ? "识别中…" : "识字"}
       </button>
@@ -1038,11 +1205,11 @@ function MainApp() {
     const ly = (sel.y / (shot?.h || 1)) * r.height + r.top;
     const lh = (sel.h / (shot?.h || 1)) * r.height;
     const top = ly + lh + 64 > window.innerHeight - 8 ? Math.max(8, ly - 66) : ly + lh + 10;
-    return { left: Math.max(8, Math.min(window.innerWidth - 760, lx)), top };
+    return { left: Math.max(8, Math.min(window.innerWidth - 870, lx)), top };
   })();
 
   return (
-    <div className={`app${overlay ? " overlay-mode" : ""}`}>
+    <div className={`app${overlay ? " overlay-mode" : ""}${longShot && !overlay ? " long-shot" : ""}`}>
       {!overlay && (
         <header
           className="topbar"
@@ -1082,7 +1249,7 @@ function MainApp() {
           </button>
 
           <div className="spacer" />
-          <span className="ver-tag">v0.2.0</span>
+          <span className="ver-tag">v0.3.0</span>
           <PreferenceControls />
 
           <div className="win-controls">
@@ -1102,7 +1269,7 @@ function MainApp() {
       <main className="stage">
         {!shot && (
           <div className="stage-empty">
-            <p>框住一块，讲清楚它。<br />支持窗口识别、像素取色、贴图钉屏与本地识字。</p>
+            <p>框住一块，讲清楚它。<br />支持窗口识别、滚动长截图、贴图钉屏与本地识字。</p>
             <button className="big-btn" onClick={() => startCapture(DELAYS[delayIdx])} disabled={busy}>
               {busy ? "正在准备…" : "立即截屏"}
             </button>
@@ -1217,5 +1384,6 @@ function MainApp() {
 
 export default function App() {
   if (isPinWindow) return <PinView />;
+  if (isScrollWindow) return <ScrollBarView />;
   return <MainApp />;
 }

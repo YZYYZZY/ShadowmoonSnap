@@ -4,6 +4,9 @@
 //!   隐藏自身窗口 → 覆盖鼠标所在显示器全屏选区 → 窗口识别 / 放大镜 → 标注
 //!   → 复制 / 保存 / 贴图钉屏 / 本地 OCR（Windows 内置引擎）。
 //!
+//! 0.3.0：新增滚动长截图（`scroll` 模块）——隐藏覆盖层抓真实屏幕、重叠行匹配拼接、
+//! 自动/手动滚轮与到底自动完成，结果回填工作台。
+//!
 //! 坐标口径：
 //!   后端一律用「虚拟屏物理像素」（Win32 rcMonitor / SetWindowPos / GetCursorPos）。
 //!   前端画布自然像素即截图物理像素，两者 1:1 对应；选区位置相对截图左上角。
@@ -15,6 +18,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindow};
+
+mod scroll;
 
 #[cfg(target_os = "windows")]
 use windows::{
@@ -643,6 +648,7 @@ pub fn run() {
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .manage(OverlayState::default())
         .manage(PinStore::default())
+        .manage(scroll::ScrollState::default())
         .setup(|app| {
             use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
             let handle = app.handle().clone();
@@ -675,6 +681,13 @@ pub fn run() {
             win_toggle_maximize,
             win_close,
             win_start_drag,
+            scroll::scroll_begin,
+            scroll::scroll_status,
+            scroll::scroll_set_auto,
+            scroll::scroll_set_speed,
+            scroll::scroll_finish,
+            scroll::scroll_cancel,
+            scroll::scroll_take_result,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Shadowmoon Snap");
