@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PreferenceControls } from "./lib/i18n";
+import { decodeQrFromRgba } from "./lib/qr";
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 const params = new URLSearchParams(window.location.search);
@@ -384,6 +385,8 @@ function MainApp() {
   const [delayIdx, setDelayIdx] = useState(0);
   const [ocr, setOcr] = useState<{ text: string; lines: string[] } | null>(null);
   const [ocrBusy, setOcrBusy] = useState(false);
+  const [qrResult, setQrResult] = useState<string | null>(null);
+  const [qrBusy, setQrBusy] = useState(false);
   const [longShot, setLongShot] = useState(false);
   const [toast, setToast] = useState<{ text: string; bad?: boolean } | null>(null);
 
@@ -1090,10 +1093,64 @@ function MainApp() {
     }
   }, [say]);
 
+  /* ---------- 二维码识别（纯前端本地解码，离线零上传） ---------- */
+
+  const runQr = useCallback(() => {
+    const img = imgRef.current;
+    const s = selRef.current;
+    if (!img || !s || s.w < 8 || s.h < 8) { say("先框选包含二维码的区域", true); return; }
+    setQrBusy(true);
+    // 让「扫码中…」先渲染一帧再做同步像素解码
+    setTimeout(() => {
+      try {
+        // 取原始截图选区像素（不带标注，避免标注线盖住二维码）
+        const w = Math.max(1, Math.round(s.w));
+        const h = Math.max(1, Math.round(s.h));
+        const c = document.createElement("canvas");
+        c.width = w; c.height = h;
+        const ctx = c.getContext("2d")!;
+        ctx.drawImage(img, s.x, s.y, s.w, s.h, 0, 0, w, h);
+        const pixels = ctx.getImageData(0, 0, w, h);
+        const found = decodeQrFromRgba(pixels.data, w, h);
+        if (found !== null) {
+          setQrResult(found);
+        } else {
+          say("没识别到二维码，试试把选区缩小到二维码附近再扫", true);
+        }
+      } catch (e) {
+        say(`扫码失败：${String(e)}`, true);
+      } finally {
+        setQrBusy(false);
+      }
+    }, 40);
+  }, [say]);
+
+  const copyQrText = useCallback(async () => {
+    if (qrResult === null) return;
+    try {
+      if (isTauri) {
+        const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+        await writeText(qrResult);
+      } else {
+        await navigator.clipboard.writeText(qrResult);
+      }
+      setQrResult(null);
+      say("二维码内容已复制");
+    } catch {
+      say("复制失败，可手动选中文字复制", true);
+    }
+  }, [qrResult, say]);
+
   /* ---------- 快捷键 ---------- */
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // 二维码弹窗打开时：Esc 关闭、Enter 复制，其余按键（含 Ctrl+C）交给原生文本框
+      if (qrResult !== null) {
+        if (e.key === "Escape") { e.preventDefault(); setQrResult(null); }
+        else if (e.key === "Enter") { e.preventDefault(); void copyQrText(); }
+        return;
+      }
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "TEXTAREA" || tag === "INPUT") {
         if (e.key === "Escape") (e.target as HTMLElement).blur();
@@ -1141,7 +1198,7 @@ function MainApp() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [copy, save, ocr, overlay, countdown, exitOverlay]);
+  }, [copy, save, ocr, overlay, countdown, exitOverlay, qrResult, copyQrText]);
 
   /* ---------- 渲染 ---------- */
 
@@ -1189,6 +1246,9 @@ function MainApp() {
       <button className="act" onClick={() => void startLongShot()} disabled={!sel || !overlay} title="滚动长截图：锁定当前选区，自动滚动拼接网页或长文（也可手动滚轮）">
         长截图
       </button>
+      <button className="act" onClick={() => runQr()} disabled={!sel || qrBusy} title="离线识别选区内的二维码（纯本地计算，不上传图片）">
+        {qrBusy ? "扫码中…" : "扫码"}
+      </button>
       <button className="act" onClick={() => void runOcr()} disabled={!sel || ocrBusy} title="本地 OCR 识别选区文字">
         {ocrBusy ? "识别中…" : "识字"}
       </button>
@@ -1205,7 +1265,7 @@ function MainApp() {
     const ly = (sel.y / (shot?.h || 1)) * r.height + r.top;
     const lh = (sel.h / (shot?.h || 1)) * r.height;
     const top = ly + lh + 64 > window.innerHeight - 8 ? Math.max(8, ly - 66) : ly + lh + 10;
-    return { left: Math.max(8, Math.min(window.innerWidth - 870, lx)), top };
+    return { left: Math.max(8, Math.min(window.innerWidth - 930, lx)), top };
   })();
 
   return (
@@ -1249,7 +1309,7 @@ function MainApp() {
           </button>
 
           <div className="spacer" />
-          <span className="ver-tag">v0.3.1</span>
+          <span className="ver-tag">v0.3.2</span>
           <PreferenceControls />
 
           <div className="win-controls">
@@ -1269,7 +1329,7 @@ function MainApp() {
       <main className="stage">
         {!shot && (
           <div className="stage-empty">
-            <p>框住一块，讲清楚它。<br />支持窗口识别、滚动长截图、贴图钉屏与本地识字。</p>
+            <p>框住一块，讲清楚它。<br />支持窗口识别、滚动长截图、离线扫码与本地识字。</p>
             <button className="big-btn" onClick={() => startCapture(DELAYS[delayIdx])} disabled={busy}>
               {busy ? "正在准备…" : "立即截屏"}
             </button>
@@ -1372,6 +1432,26 @@ function MainApp() {
                   }
                 }}
               >复制文本</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 二维码识别结果弹窗 */}
+      {qrResult !== null && (
+        <div className="ocr-mask" onClick={() => setQrResult(null)}>
+          <div className="ocr-card" onClick={(e) => e.stopPropagation()}>
+            <div className="ocr-head">
+              <span>二维码识别结果 · {qrResult.length} 字符</span>
+              <button className="icon-btn" onClick={() => setQrResult(null)}>关闭</button>
+            </div>
+            <textarea defaultValue={qrResult} readOnly autoFocus onFocus={(e) => e.currentTarget.select()} />
+            <div className="ocr-foot qr-foot">
+              <span className="qr-tip">{/^https?:\/\//i.test(qrResult) ? "识别到链接，请确认可信后再打开" : "本地离线解码 · 未上传图片"}</span>
+              <div className="qr-actions">
+                <button className="act" onClick={() => setQrResult(null)}>取消</button>
+                <button className="act primary" onClick={() => void copyQrText()}>一键复制 (Enter)</button>
+              </div>
             </div>
           </div>
         </div>

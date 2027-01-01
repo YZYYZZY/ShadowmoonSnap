@@ -1,6 +1,6 @@
 [package]
 name = "shadowmoon-snap"
-version = "0.3.1"
+version = "0.3.2"
 description = "Shadowmoon Snap — 截图、标注、钉在屏上"
 authors = ["Shadowmoon"]
 edition = "2021"

@@ -521,6 +521,10 @@
 .ocr-empty { color: var(--sm-fg-3); font-size: 12.5px; padding: 30px 0; text-align: center; }
 .ocr-foot { display: flex; justify-content: flex-end; }
 
+.qr-foot { align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.qr-tip { font-size: 11px; color: var(--sm-fg-3); }
+.qr-actions { display: flex; align-items: center; gap: 8px; }
+
 /* ---------- 贴图（Pin）窗口 ---------- */
 
 .pin-root {
