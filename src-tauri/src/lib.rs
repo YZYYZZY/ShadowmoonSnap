@@ -507,7 +507,7 @@ fn shot_capture_b64() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn pin_open(
+async fn pin_open(
     app: tauri::AppHandle,
     store: State<'_, PinStore>,
     png_b64: String,

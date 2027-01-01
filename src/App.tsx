@@ -1249,7 +1249,7 @@ function MainApp() {
           </button>
 
           <div className="spacer" />
-          <span className="ver-tag">v0.3.0</span>
+          <span className="ver-tag">v0.3.1</span>
           <PreferenceControls />
 
           <div className="win-controls">

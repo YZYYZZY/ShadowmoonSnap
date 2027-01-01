@@ -5,7 +5,7 @@
 //! 自动模式下连续多帧无变化视为到底部并自动完成；任意时刻可按 Esc 或点「取消」退出。
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use image::{imageops::FilterType, RgbaImage};
+use image::RgbaImage;
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,6 +43,8 @@ pub struct ScrollShared {
     wheel_delta: AtomicI32,
     finished: AtomicBool,
     cancelled: AtomicBool,
+    orig_cx: AtomicI32,
+    orig_cy: AtomicI32,
     total_h: AtomicU32,
     frames: AtomicU32,
     last_dy: AtomicI32,
@@ -66,27 +68,31 @@ pub struct ScrollStatusOut {
 
 /* ================= 纯函数：重叠匹配与拼接 ================= */
 
-fn sample_mad(prev: &RgbaImage, next: &RgbaImage, dy: u32, xs: &[u32], rows: usize) -> f32 {
+fn sample_mad_pruned(prev: &RgbaImage, next: &RgbaImage, dy: u32, xs: &[u32], ys: &[u32], limit: f32) -> f32 {
     let w = prev.width().min(next.width());
-    let h = prev.height().min(next.height());
-    if dy >= h {
-        return f32::MAX;
-    }
-    let overlap = h - dy;
-    let n = rows.min(overlap as usize).max(1);
+    let stride = prev.width() as usize * 4;
+    let stride_n = next.width() as usize * 4;
+    let ps = prev.as_raw();
+    let ns = next.as_raw();
     let mut sum = 0u64;
     let mut cnt = 0u64;
-    for r in 0..n {
-        let y = if n <= 1 { 0 } else { (r as u32 * (overlap - 1)) / (n as u32 - 1) };
+    for (r, &y) in ys.iter().enumerate() {
         let py = y + dy;
+        if py >= prev.height() || y >= next.height() {
+            return f32::MAX;
+        }
+        let po = py as usize * stride;
+        let no = y as usize * stride_n;
         for &x in xs {
-            if x >= w {
-                continue;
-            }
-            let p = prev.get_pixel(x, py).0;
-            let q = next.get_pixel(x, y).0;
-            sum += (p[0].abs_diff(q[0]) as u64) + (p[1].abs_diff(q[1]) as u64) + (p[2].abs_diff(q[2]) as u64);
+            if x >= w { continue; }
+            let xi = x as usize * 4;
+            sum += (ps[po + xi].abs_diff(ns[no + xi]) as u64)
+                + (ps[po + xi + 1].abs_diff(ns[no + xi + 1]) as u64)
+                + (ps[po + xi + 2].abs_diff(ns[no + xi + 2]) as u64);
             cnt += 3;
+        }
+        if cnt > 0 && r % 8 == 7 && sum as f32 > limit * cnt as f32 * 1.2 + 40.0 {
+            return sum as f32 / cnt as f32;
         }
     }
     if cnt == 0 { f32::MAX } else { sum as f32 / cnt as f32 }
@@ -105,19 +111,21 @@ pub fn find_vertical_shift(prev: &RgbaImage, next: &RgbaImage) -> (i32, f32, f32
     let usable_w = w.saturating_sub(gutter).max(16);
     let xs: Vec<u32> = (0..64).map(|i| 2 + (i as u32 * (usable_w - 5)) / 63).collect();
 
-    let mad0 = sample_mad(prev, next, 0, &xs, 48);
+    // 允许单步最大约 80% 视口高度的位移（最少保留 72px 重叠以跨过周期性色块边界）
+    let min_overlap = ((h as f32 * 0.2) as u32).clamp(72, 200).min(h.saturating_sub(5));
+    // 固定采样行 ys：覆盖重叠带内每一行，真整数位移 MAD 严格最小、±1px 必在边界行产生误差
+    let ys: Vec<u32> = (0..min_overlap).collect();
+    let mad0 = sample_mad_pruned(prev, next, 0, &xs, &ys, f32::MAX);
     if mad0 < 1.2 {
         return (0, mad0, mad0);
     }
-    // 允许单步最大约 80% 视口高度的位移（至少保留 20% 重叠，最少 40px）
-    let min_overlap = ((h as f32 * 0.2) as u32).clamp(40, 160).min(h.saturating_sub(5));
     let max_dy = h.saturating_sub(min_overlap);
     let mut best_dy = 0u32;
     let mut best_m = f32::MAX;
     let mut best_score = f32::MAX;
     if max_dy >= 4 {
         for dy in 4..=max_dy {
-            let m = sample_mad(prev, next, dy, &xs, 48);
+            let m = sample_mad_pruned(prev, next, dy, &xs, &ys, best_m);
             // 极轻微的平局偏向小位移，避免纯色区域误跳大位移
             let score = m + (dy as f32) * 0.001;
             if score < best_score {
@@ -175,13 +183,26 @@ impl Stitcher {
 }
 
 fn build_preview(st: &Stitcher) -> String {
-    let full = st.to_image();
-    let w = full.width() as f32;
-    let h = full.height() as f32;
-    let k = (96.0 / w).min(120.0 / h).min(1.0);
-    let pw = (w * k).round().max(1.0) as u32;
-    let ph = (h * k).round().max(1.0) as u32;
-    let small = image::imageops::resize(&full, pw, ph, FilterType::Triangle);
+    // 直接从长图缓冲按网格抽样生成缩略图，避免整根长图拷贝与缩放（长图越长越不能全量复制）
+    let w = st.buf.width();
+    let len = st.len.max(1);
+    let k = (96.0 / w as f32).min(120.0 / len as f32).min(1.0);
+    let pw = (w as f32 * k).round().max(1.0) as u32;
+    let ph = (len as f32 * k).round().max(1.0) as u32;
+    let mut small = RgbaImage::new(pw, ph);
+    let stride = w as usize * 4;
+    let src = st.buf.as_raw();
+    for oy in 0..ph {
+        let sy = ((oy as u64 * len as u64) / ph as u64).min((len - 1) as u64) as u32;
+        let row_off = sy as usize * stride;
+        for ox in 0..pw {
+            let sx = ((ox as u64 * w as u64) / pw as u64).min((w - 1) as u64) as usize;
+            let si = row_off + sx * 4;
+            let di = ((oy * pw + ox) as usize) * 4;
+            let dst = small.as_mut();
+            dst[di] = src[si]; dst[di + 1] = src[si + 1]; dst[di + 2] = src[si + 2]; dst[di + 3] = 255;
+        }
+    }
     match encode_png(&small) {
         Ok(png) => STANDARD.encode(png),
         Err(_) => String::new(),
@@ -191,7 +212,7 @@ fn build_preview(st: &Stitcher) -> String {
 /* ================= 命令 ================= */
 
 #[tauri::command]
-pub fn scroll_begin(
+pub async fn scroll_begin(
     app: tauri::AppHandle,
     main_window: WebviewWindow,
     state: State<'_, ScrollState>,
@@ -270,7 +291,11 @@ pub fn scroll_begin(
         })?;
         let _ = win.set_focus();
 
+        let mut orig_pt = POINT { x: 0, y: 0 };
+        unsafe { let _ = GetCursorPos(&mut orig_pt); }
         let shared = Arc::new(ScrollShared {
+            orig_cx: AtomicI32::new(orig_pt.x),
+            orig_cy: AtomicI32::new(orig_pt.y),
             stop: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
             auto_scroll: AtomicBool::new(true),
@@ -380,14 +405,80 @@ pub fn scroll_take_result(state: State<'_, ScrollState>) -> Result<String, Strin
 
 /* ================= 会话主循环（后台线程） ================= */
 
+/// 直接 BitBlt 抓取屏幕物理矩形（只抓选区大小，不整屏拷贝），返回不透明 RGBA 图。
 #[cfg(target_os = "windows")]
-fn send_wheel_at(px: i32, py: i32, delta: i32) {
+fn capture_screen_rect(sx: i32, sy: i32, w: u32, h: u32) -> Result<RgbaImage, String> {
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+        GetDIBits, ReleaseDC, SelectObject, GetWindowDC, BITMAPINFO, BITMAPINFOHEADER,
+        BI_RGB, DIB_RGB_COLORS, HGDIOBJ, SRCCOPY,
+    };
+    unsafe {
+        let hwnd_desk = windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow();
+        let hdc_screen = GetWindowDC(Some(hwnd_desk));
+        if hdc_screen.0.is_null() {
+            return Err("GetWindowDC 失败".into());
+        }
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        if hdc_mem.0.is_null() {
+            ReleaseDC(Some(hwnd_desk), hdc_screen);
+            return Err("CreateCompatibleDC 失败".into());
+        }
+        let hbmp = CreateCompatibleBitmap(hdc_screen, w as i32, h as i32);
+        if hbmp.0.is_null() {
+            let _ = DeleteDC(hdc_mem);
+            ReleaseDC(Some(hwnd_desk), hdc_screen);
+            return Err("CreateCompatibleBitmap 失败".into());
+        }
+        let old_obj = SelectObject(hdc_mem, HGDIOBJ(hbmp.0));
+        let blt_ok = BitBlt(hdc_mem, 0, 0, w as i32, h as i32, Some(hdc_screen), sx, sy, SRCCOPY).is_ok();
+
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+        let lines = if blt_ok {
+            GetDIBits(hdc_mem, hbmp, 0, h, Some(buf.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS)
+        } else { 0 };
+
+        // BGRA -> RGBA，并强制 alpha=255（GDI 位图 alpha 常为 0）
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+
+        SelectObject(hdc_mem, old_obj);
+        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        let _ = DeleteDC(hdc_mem);
+        ReleaseDC(Some(hwnd_desk), hdc_screen);
+
+        if !blt_ok || lines as u32 != h {
+            return Err(format!("BitBlt/GetDIBits 失败 lines={lines}"));
+        }
+        RgbaImage::from_raw(w, h, buf).ok_or_else(|| "像素缓冲尺寸不符".into())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn send_wheel_at(rx: i32, ry: i32, rw: i32, rh: i32, px: i32, py: i32, delta: i32) {
     unsafe {
         let mut cur = POINT { x: 0, y: 0 };
         let _ = GetCursorPos(&mut cur);
-        if cur.x != px || cur.y != py {
+        // 光标已经在选区内就保持不动（与用户手动滚轮完全一致）；不在选区内才移入选区中心并留时间稳定
+        if cur.x < rx || cur.x >= rx + rw || cur.y < ry || cur.y >= ry + rh {
             let _ = SetCursorPos(px, py);
-            std::thread::sleep(Duration::from_millis(18));
+            std::thread::sleep(Duration::from_millis(45));
         }
         let mut inp: INPUT = std::mem::zeroed();
         inp.r#type = INPUT_MOUSE;
@@ -398,9 +489,6 @@ fn send_wheel_at(px: i32, py: i32, delta: i32) {
         inp.Anonymous.mi.time = 0;
         inp.Anonymous.mi.dwExtraInfo = 0;
         let _ = SendInput(&[inp], std::mem::size_of::<INPUT>() as i32);
-        if cur.x != px || cur.y != py {
-            let _ = SetCursorPos(cur.x, cur.y);
-        }
     }
 }
 
@@ -417,26 +505,31 @@ fn run_session(
     mon_cx: i32,
     mon_cy: i32,
 ) {
-    let (mx, my, mw, mh, cx0, cy0, w, h) = geo;
-    let monitor = match xcap::Monitor::from_point(mx + mw / 2, my + mh / 2) {
-        Ok(m) => m,
-        Err(_) => {
-            shared.cancel.store(true, Ordering::Relaxed);
-            cleanup_session(&app, &shared, false, geo);
-            return;
-        }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_session_inner(app.clone(), shared.clone(), geo, mon_cx, mon_cy);
+    }));
+    if res.is_err() && !shared.finished.load(Ordering::Relaxed) {
+        // 后台线程异常退出时兜底恢复主窗口与控制条，绝不让桌面卡在无主窗口状态
+        cleanup_session(&app, &shared, false, geo);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_session_inner(
+    app: tauri::AppHandle,
+    shared: Arc<ScrollShared>,
+    geo: (i32, i32, i32, i32, i32, i32, u32, u32), // mx, my, mw, mh, cx0, cy0, w, h
+    mon_cx: i32,
+    mon_cy: i32,
+) {
+    let (mx, my, _mw, _mh, _cx0, _cy0, w, h) = geo;
+    let sx_screen = mx + _cx0;
+    let sy_screen = my + _cy0;
+    let grab = || -> Result<RgbaImage, String> {
+        capture_screen_rect(sx_screen, sy_screen, w, h)
     };
 
-    let grab = |_: &xcap::Monitor| -> Result<RgbaImage, String> {
-        let full = monitor.capture_image().map_err(|e| format!("抓屏失败：{e}"))?;
-        let x = cx0.clamp(0, full.width().saturating_sub(1) as i32) as u32;
-        let y = cy0.clamp(0, full.height().saturating_sub(1) as i32) as u32;
-        let cw = w.min(full.width() - x);
-        let ch = h.min(full.height() - y);
-        Ok(image::imageops::crop_imm(&full, x, y, cw, ch).to_image())
-    };
-
-    let mut prev = match grab(&monitor) {
+    let mut prev = match grab() {
         Ok(f) => f,
         Err(e) => {
             if let Ok(mut st) = shared.status.lock() { *st = e; }
@@ -453,8 +546,9 @@ fn run_session(
     let mut last_wheel = Instant::now() - Duration::from_millis(900); // 让首帧先稳定，再发第一次滚轮
     let mut last_preview = Instant::now();
     let mut last_auto_gen = 0u32;
-    let mut still_count = 0u32;
+    let mut last_progress = Instant::now();
     let mut esc_was_down = false;
+    let mut grab_err_cnt = 0u32;
 
     loop {
         std::thread::sleep(Duration::from_millis(110));
@@ -485,13 +579,14 @@ fn run_session(
         let gen = shared.auto_gen.load(Ordering::Relaxed);
         if gen != last_auto_gen {
             last_auto_gen = gen;
-            still_count = 0;
+            last_progress = Instant::now();
             last_wheel = Instant::now() - Duration::from_millis(700);
         }
 
         let mut do_compare = false;
         if auto_on && last_wheel.elapsed() >= Duration::from_millis(640) {
-            send_wheel_at(mon_cx, mon_cy, shared.wheel_delta.load(Ordering::Relaxed));
+            let wd = shared.wheel_delta.load(Ordering::Relaxed);
+            send_wheel_at(sx_screen, sy_screen, w as i32, h as i32, mon_cx, mon_cy, wd);
             last_wheel = Instant::now();
             // 等待页面滚动与重绘稳定后再抓帧
             std::thread::sleep(Duration::from_millis(320));
@@ -505,17 +600,26 @@ fn run_session(
             continue;
         }
 
-        let next = match grab(&monitor) {
-            Ok(f) => f,
-            Err(_) => continue,
+        let next = match grab() {
+            Ok(f) => {
+                grab_err_cnt = 0;
+                f
+            }
+            Err(_) => {
+                grab_err_cnt += 1;
+                if grab_err_cnt >= 20 {
+                    if let Ok(mut st) = shared.status.lock() { *st = "连续抓屏失败，已终止并恢复".into(); }
+                    cleanup_session(&app, &shared, false, geo);
+                    return;
+                }
+                continue;
+            }
         };
         let (best_dy, best_m, mad0) = find_vertical_shift(&prev, &next);
 
         if mad0 < 1.2 {
-            // 画面基本未动：自动模式下持续不动说明可能到底了
-            still_count += 1;
-            if auto_on && still_count >= 6 && last_wheel.elapsed() >= Duration::from_millis(900) {
-                // 连续多帧无变化且距上次滚轮较久 → 视为已滚到底
+            // 画面未动：自动模式下持续一段时间（2.2 秒）没有任何新增行，视为已到底部
+            if auto_on && last_progress.elapsed() >= Duration::from_millis(2200) {
                 if let Ok(mut st) = shared.status.lock() { *st = "已到底部，自动完成".into(); }
                 finish_ok(&shared, &stitcher);
                 cleanup_session(&app, &shared, true, geo);
@@ -524,7 +628,7 @@ fn run_session(
             continue;
         }
 
-        if best_dy >= 4 && best_m < 20.0 {
+        if best_dy >= 4 && best_m < 20.0 && best_m < mad0 * 0.4 {
             let added = stitcher.append(&next, best_dy as u32);
             shared.total_h.store(stitcher.len, Ordering::Relaxed);
             shared.last_dy.store(added as i32, Ordering::Relaxed);
@@ -532,7 +636,7 @@ fn run_session(
                 shared.frames.fetch_add(1, Ordering::Relaxed);
             }
             prev = next;
-            still_count = 0;
+            last_progress = Instant::now();
             if let Ok(mut st) = shared.status.lock() {
                 *st = format!("拼接中 · 本次 +{added}px");
             }
@@ -544,7 +648,7 @@ fn run_session(
         } else {
             // 画面有变化但重叠不够（滚太快或局部动画）：以最新帧为基准，不破坏已拼结果
             prev = next;
-            still_count = 0;
+            last_progress = Instant::now(); // 画面仍在变化就不算到底
             if let Ok(mut st) = shared.status.lock() {
                 *st = "画面变化较大，正在继续跟踪（也可手动慢滚）…".into();
             }
@@ -575,6 +679,17 @@ fn cleanup_session(
     geo: (i32, i32, i32, i32, i32, i32, u32, u32),
 ) {
     let (mx, my, mw, mh, _, _, _, _) = geo;
+
+    // 0. 恢复会话前的光标位置（仅当光标仍停留在选区内部时，避免打断用户手动移动）
+    unsafe {
+        let mut cur = POINT { x: 0, y: 0 };
+        let _ = GetCursorPos(&mut cur);
+        let rx = geo.0 + geo.4;
+        let ry = geo.1 + geo.5;
+        if cur.x >= rx && cur.x < rx + geo.6 as i32 && cur.y >= ry && cur.y < ry + geo.7 as i32 {
+            let _ = SetCursorPos(shared.orig_cx.load(Ordering::Relaxed), shared.orig_cy.load(Ordering::Relaxed));
+        }
+    }
 
     // 1. 关掉小控制条窗口
     if let Some(w) = app.get_webview_window("scroll-ctrl") {
@@ -718,6 +833,22 @@ mod tests {
     }
 
     #[test]
+    fn vertical_shift_exact_on_periodic_blocks() {
+        // 60px 周期色条：不同步进下都不允许出现 ±3px 的累积漂移
+        let mut col = RgbaImage::new(400, 4000);
+        for y in 0..4000u32 {
+            let c = Rgba([((y / 60) * 37 % 200 + 30) as u8, ((y / 60) * 83 % 200 + 20) as u8, ((y / 60) * 29 % 180 + 40) as u8, 255]);
+            for x in 0..400 { col.put_pixel(x, y, c); }
+        }
+        for step in [287u32, 285, 289, 286, 288, 284] {
+            let prev = crop(&col, 0, 520);
+            let next = crop(&col, step, 520);
+            let (dy, _, _) = find_vertical_shift(&prev, &next);
+            assert_eq!(dy, step as i32, "周期色块 step={step} 匹配不准 dy={dy}");
+        }
+    }
+
+    #[test]
     fn stitcher_respects_max_height_cap() {
         let world = make_world(200, 2000);
         let h = 200u32;
@@ -728,4 +859,56 @@ mod tests {
         assert_eq!(st.len, 500);
         assert_eq!(st.to_image().height(), 500);
     }
+
+    /// 真机滚动拼接集成测试（默认跳过）：外部准备置顶可滚动页面后设 SM_TEST_RECT="x,y,w,h" 与 SM_TEST_OUT 运行。
+    #[test]
+    #[ignore]
+    fn live_screen_scroll_stitch() {
+        let rect_s = std::env::var("SM_TEST_RECT").expect("SM_TEST_RECT");
+        let out_p = std::env::var("SM_TEST_OUT").expect("SM_TEST_OUT");
+        let nums: Vec<i32> = rect_s.split(',').map(|s| s.trim().parse().unwrap()).collect();
+        let (rx, ry, rw, rh) = (nums[0], nums[1], nums[2] as u32, nums[3] as u32);
+
+        let mut prev = capture_screen_rect(rx, ry, rw, rh).expect("initial capture");
+        let mut st = Stitcher::new(&prev, 24000);
+        let mut last_progress = Instant::now();
+        let mut last_wheel = Instant::now() - Duration::from_millis(1000);
+        let start = Instant::now();
+        let mut loop_cnt = 0u32;
+        while start.elapsed() < Duration::from_secs(75) {
+            loop_cnt += 1;
+            std::thread::sleep(Duration::from_millis(100));
+            if last_progress.elapsed() >= Duration::from_millis(2500) && st.len > rh + 500 {
+                eprintln!("LIVE bottom reached len={} after {} loops", st.len, loop_cnt);
+                break;
+            }
+            if last_wheel.elapsed() >= Duration::from_millis(650) {
+                send_wheel_at(rx, ry, rw as i32, rh as i32, rx + rw as i32 / 3, ry + rh as i32 / 2, -520);
+                last_wheel = Instant::now();
+                std::thread::sleep(Duration::from_millis(320));
+            }
+            let next = match capture_screen_rect(rx, ry, rw, rh) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            let (dy, m, mad0) = find_vertical_shift(&prev, &next);
+            if mad0 < 1.2 { continue; }
+            if dy >= 4 && m < 20.0 && m < mad0 * 0.4 {
+                let added = st.append(&next, dy as u32);
+                prev = next;
+                if added > 0 {
+                    last_progress = Instant::now();
+                    eprintln!("LIVE step added={added} total={}", st.len);
+                }
+            } else {
+                prev = next;
+                last_progress = Instant::now();
+            }
+        }
+        let png = encode_png(&st.to_image()).unwrap();
+        std::fs::write(&out_p, &png).unwrap();
+        eprintln!("LIVE saved {}x{} -> {}", st.to_image().width(), st.len, out_p);
+        assert!(st.len > 6000, "长图高度应远大于单屏，实际 {}", st.len);
+    }
+
 }
